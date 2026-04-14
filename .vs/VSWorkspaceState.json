@@ -1,11 +1,4 @@
 {
-  "ExpandedNodes": [
-    "",
-    "\\out",
-    "\\out\\build"
-  ],
-  "SelectedNode": "\\out\\build",
-  "PreviewInSolutionExplorer": false,
   "OutputFoldersPerTargetSystem": {
     "Local Machine": [
       "out\\build\\x64-Debug",
@@ -15,5 +8,10 @@
       "out\\build\\x86-Release",
       "out\\install\\x86-Release"
     ]
-  }
+  },
+  "ExpandedNodes": [
+    ""
+  ],
+  "SelectedNode": "\\CMakeLists.txt",
+  "PreviewInSolutionExplorer": false
 }
