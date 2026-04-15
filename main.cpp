@@ -9,7 +9,7 @@
 
 #pragma comment(lib, "winmm.lib")
 
-constexpr double kCpsValueUpdateIntervalMs = 0.0; // MS between live CPS updates
+constexpr double kCpsValueUpdateIntervalMs = 10.0; // MS between live CPS updates
 constexpr double kWindowMaxRefreshRateHz = 30.0; // Window refresh rate cap.
 constexpr double kPeakSpreadWindowMs = 1000.0; // Rolling verification window for Peak CPS. Lower reacts faster; higher is steadier.
 // 1000ms should be essentially perfect, but larger values mean you have to be clicking longer for it to start reading off the live value (at 1000ms this is about 1 second)
@@ -119,6 +119,7 @@ struct AppState {
     double last_click_time_ms = -1.0;
     double cached_live_cps = 0.0;
     double last_live_cps_update_ms = -1.0;
+    bool ui_dirty = true;
     HFONT main_font = nullptr;
     HFONT sub_font = nullptr;
     HFONT hint_font = nullptr;
@@ -423,7 +424,30 @@ void register_click(AppState* state, double t_ms) {
     state->click_times_ms.push_back(t_ms);
     ++state->total_clicks;
     state->last_click_time_ms = t_ms;
+    state->ui_dirty = true;
     update_verified_peak(state, t_ms);
+}
+
+void process_raw_input_message(AppState* state, LPARAM lparam) {
+    RAWINPUT raw{};
+    UINT size = sizeof(raw);
+
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != size) {
+        return;
+    }
+
+    if (raw.header.dwType != RIM_TYPEMOUSE) {
+        return;
+    }
+
+    if (raw.data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) {
+        register_click(state, now_ms(state));
+    }
+}
+
+void drain_pending_raw_input_messages(HWND hwnd, AppState* state, LPARAM first_lparam) {
+    (void)hwnd;
+    process_raw_input_message(state, first_lparam);
 }
 
 bool register_raw_mouse(HWND hwnd) {
@@ -442,6 +466,7 @@ void reset_stats(AppState* state) {
     state->total_clicks = 0;
     state->cached_live_cps = 0.0;
     state->last_live_cps_update_ms = -1.0;
+    state->ui_dirty = true;
 }
 
 void discard_pending_raw_input(HWND hwnd) {
@@ -489,22 +514,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         }
 
-        RAWINPUT raw{};
-        UINT size = sizeof(raw);
-
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == size) {
-            if (raw.header.dwType == RIM_TYPEMOUSE) {
-                if (raw.data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) {
-                    register_click(state, now_ms(state));
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-            }
-        }
-
+        drain_pending_raw_input_messages(hwnd, state, lparam);
         return 0;
     }
 
     case WM_TIMER: {
+        if (!state) {
+            return 0;
+        }
+
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -603,6 +621,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
             int hint_y = content.bottom - hint_h - kHintBottomGapPx;
             draw_text_centered(mem_dc, hint_text, hint_y, state->hint_font, kHintTextColor, content);
+            state->ui_dirty = false;
         }
 
         BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
