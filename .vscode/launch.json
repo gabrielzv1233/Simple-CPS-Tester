@@ -8,7 +8,7 @@
             "name": "CMake: Launch RawCPSTester (x64-Release)",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/out/build/x64-Release/RawCPSTester.exe",
+            "program": "${workspaceFolder}/build/Release/RawCPSTester.exe",
             "args": [],
             "cwd": "${workspaceFolder}",
             "environment": [],

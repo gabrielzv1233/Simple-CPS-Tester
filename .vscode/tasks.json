@@ -14,19 +14,19 @@
 		},
 		{
 			"label": "CMake: build x64-Release",
-			"type": "shell",
+			"type": "process",
 			"command": "cmake",
 			"args": [
 				"--build",
-				"${workspaceFolder}/out/build/x64-Release",
+				"${workspaceFolder}\\build",
 				"--config",
-				"RelWithDebInfo"
+				"Release"
 			],
 			"group": "build",
 			"problemMatcher": [
 				"$msCompile"
 			],
-			"detail": "Build the existing x64-Release CMake tree used by Visual Studio 2022"
+			"detail": "Build the existing Visual Studio 2022 x64 Release CMake tree"
 		}
 	]
 }
