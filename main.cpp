@@ -9,13 +9,34 @@
 
 #pragma comment(lib, "winmm.lib")
 
+constexpr double kCpsValueUpdateIntervalMs = 0.0; // MS between live CPS updates
+constexpr double kWindowMaxRefreshRateHz = 30.0; // Window refresh rate cap.
+constexpr double kPeakSpreadWindowMs = 1000.0; // Rolling verification window for Peak CPS. Lower reacts faster; higher is steadier.
+// 1000ms should be essentially perfect, but larger values mean you have to be clicking longer for it to start reading off the live value (at 1000ms this is about 1 second)
+
+
+constexpr UINT ui_timer_interval_ms(double refresh_rate_hz) {
+    double safe_refresh_rate_hz = refresh_rate_hz > 0.0 ? refresh_rate_hz : 1000.0;
+    double interval_ms = 1000.0 / safe_refresh_rate_hz;
+    UINT rounded_up_interval_ms = static_cast<UINT>(interval_ms);
+    if (static_cast<double>(rounded_up_interval_ms) < interval_ms) {
+        ++rounded_up_interval_ms;
+    }
+
+    return rounded_up_interval_ms > 0 ? rounded_up_interval_ms : 1U;
+}
+
 constexpr size_t kTimestampCapacity = 131072;
 constexpr size_t kRecentIntervalSampleCount = 32;
 constexpr size_t kMinMicroburstSafeClickCount = 10;
 constexpr double kBurstGapRatio = 0.25;
-constexpr double kBurstGapThresholdCeilingMs = 0.25;
+constexpr double kBurstGapThresholdCeilingMs = 1.0;
+constexpr size_t kLiveClusterSampleCount = 16;
+constexpr size_t kMaxLiveClickSamples = 256;
+constexpr double kLiveClusterGapFloorMs = 0.05;
+constexpr double kLiveClusterGapCeilingMs = 1.0;
 constexpr UINT_PTR kUiTimerId = 1;
-constexpr UINT kUiTimerMs = 1;
+constexpr UINT kUiTimerMs = ui_timer_interval_ms(kWindowMaxRefreshRateHz);
 
 constexpr int kDefaultWindowWidth = 300;
 constexpr int kDefaultWindowHeight = 200;
@@ -96,6 +117,8 @@ struct AppState {
     unsigned long long total_clicks = 0;
     double peak_cps = 0.0;
     double last_click_time_ms = -1.0;
+    double cached_live_cps = 0.0;
+    double last_live_cps_update_ms = -1.0;
     HFONT main_font = nullptr;
     HFONT sub_font = nullptr;
     HFONT hint_font = nullptr;
@@ -162,7 +185,7 @@ void draw_text_centered(HDC hdc, const wchar_t* text, int y, HFONT font, COLORRE
 }
 
 void prune_old_clicks(AppState* state, double current_ms) {
-    double cutoff = current_ms - 1000.0;
+    double cutoff = current_ms - kPeakSpreadWindowMs;
     while (state->click_times_ms.size && state->click_times_ms.front() < cutoff) {
         state->click_times_ms.pop_front();
     }
@@ -215,6 +238,152 @@ double recent_avg_interval_ms(const TimestampRing& ring) {
     return sum / static_cast<double>(count);
 }
 
+double compute_verified_window_cps(const TimestampRing& ring, double current_ms) {
+    double window_ms = kPeakSpreadWindowMs > 0.0 ? kPeakSpreadWindowMs : 1000.0;
+    double cps_scale = 1000.0 / window_ms;
+    size_t count = ring.size;
+    if (count == 0) {
+        return 0.0;
+    }
+
+    if (count == 1) {
+        double remaining_ms = (ring[0] + window_ms) - current_ms;
+        return std::clamp(remaining_ms / window_ms, 0.0, 1.0) * cps_scale;
+    }
+
+    double cps = static_cast<double>(count) * cps_scale;
+    double avg_interval_ms = recent_avg_interval_ms(ring);
+    if (avg_interval_ms > 0.0) {
+        double cutoff = current_ms - window_ms;
+        double oldest_gap_ms = ring[0] - cutoff;
+        if (oldest_gap_ms > 0.0) {
+            cps -= std::clamp(oldest_gap_ms / avg_interval_ms, 0.0, 1.0) * cps_scale;
+        }
+    }
+
+    if (cps < 0.0) {
+        cps = 0.0;
+    }
+
+    return cps;
+}
+
+void push_live_cluster(
+    std::array<double, kLiveClusterSampleCount>& cluster_starts_ms,
+    std::array<size_t, kLiveClusterSampleCount>& cluster_click_counts,
+    size_t& cluster_count,
+    double cluster_start_ms,
+    size_t click_count
+) {
+    if (cluster_count < kLiveClusterSampleCount) {
+        cluster_starts_ms[cluster_count] = cluster_start_ms;
+        cluster_click_counts[cluster_count] = click_count;
+        ++cluster_count;
+        return;
+    }
+
+    for (size_t i = 1; i < cluster_count; ++i) {
+        cluster_starts_ms[i - 1] = cluster_starts_ms[i];
+        cluster_click_counts[i - 1] = cluster_click_counts[i];
+    }
+
+    cluster_starts_ms[cluster_count - 1] = cluster_start_ms;
+    cluster_click_counts[cluster_count - 1] = click_count;
+}
+
+double estimate_live_cps(const TimestampRing& ring, double current_ms, double ms_since_last_click, double fallback_cps) {
+    if (ring.size == 0) {
+        return 0.0;
+    }
+
+    if (ring.size == 1) {
+        return fallback_cps;
+    }
+
+    size_t start = ring.size > kMaxLiveClickSamples ? ring.size - kMaxLiveClickSamples : 0;
+    double max_gap_ms = 0.0;
+    for (size_t i = start + 1; i < ring.size; ++i) {
+        double gap_ms = ring[i] - ring[i - 1];
+        if (gap_ms > max_gap_ms) {
+            max_gap_ms = gap_ms;
+        }
+    }
+
+    double cluster_gap_threshold_ms = std::clamp(
+        max_gap_ms * kBurstGapRatio,
+        kLiveClusterGapFloorMs,
+        kLiveClusterGapCeilingMs
+    );
+
+    std::array<double, kLiveClusterSampleCount> cluster_starts_ms{};
+    std::array<size_t, kLiveClusterSampleCount> cluster_click_counts{};
+    size_t cluster_count = 0;
+
+    double cluster_start_ms = ring[start];
+    size_t cluster_click_count = 1;
+
+    for (size_t i = start + 1; i < ring.size; ++i) {
+        double gap_ms = ring[i] - ring[i - 1];
+        if (gap_ms <= cluster_gap_threshold_ms) {
+            ++cluster_click_count;
+            continue;
+        }
+
+        push_live_cluster(
+            cluster_starts_ms,
+            cluster_click_counts,
+            cluster_count,
+            cluster_start_ms,
+            cluster_click_count
+        );
+        cluster_start_ms = ring[i];
+        cluster_click_count = 1;
+    }
+
+    push_live_cluster(
+        cluster_starts_ms,
+        cluster_click_counts,
+        cluster_count,
+        cluster_start_ms,
+        cluster_click_count
+    );
+
+    if (cluster_count < 2) {
+        return fallback_cps;
+    }
+
+    size_t total_clicks = 0;
+    for (size_t i = 0; i < cluster_count; ++i) {
+        total_clicks += cluster_click_counts[i];
+    }
+
+    double span_ms = cluster_starts_ms[cluster_count - 1] - cluster_starts_ms[0];
+    if (span_ms <= 0.0) {
+        return fallback_cps;
+    }
+
+    double avg_cycle_ms = span_ms / static_cast<double>(cluster_count - 1);
+    double idle_ms = ms_since_last_click >= 0.0 ? ms_since_last_click : current_ms - ring[ring.size - 1];
+    if (idle_ms < 0.0) {
+        idle_ms = 0.0;
+    }
+
+    double effective_window_ms = span_ms + avg_cycle_ms + idle_ms;
+    if (effective_window_ms <= 0.0) {
+        return fallback_cps;
+    }
+
+    return static_cast<double>(total_clicks) * 1000.0 / effective_window_ms;
+}
+
+void update_verified_peak(AppState* state, double current_ms) {
+    prune_old_clicks(state, current_ms);
+    double verified_cps = compute_verified_window_cps(state->click_times_ms, current_ms);
+    if (verified_cps > state->peak_cps) {
+        state->peak_cps = verified_cps;
+    }
+}
+
 Snapshot get_snapshot(AppState* state, double current_ms) {
     prune_old_clicks(state, current_ms);
 
@@ -228,36 +397,24 @@ Snapshot get_snapshot(AppState* state, double current_ms) {
         }
     }
 
-    size_t count = state->click_times_ms.size;
+    double verified_cps = compute_verified_window_cps(state->click_times_ms, current_ms);
+    bool should_refresh_live_cps =
+        state->last_live_cps_update_ms < 0.0 ||
+        kCpsValueUpdateIntervalMs <= 0.0 ||
+        state->click_times_ms.size == 0 ||
+        (current_ms - state->last_live_cps_update_ms) >= kCpsValueUpdateIntervalMs;
 
-    if (count == 0) {
-        snapshot.instant_cps = 0.0;
-    }
-    else if (count == 1) {
-        double remaining_ms = (state->click_times_ms[0] + 1000.0) - current_ms;
-        snapshot.instant_cps = std::clamp(remaining_ms / 1000.0, 0.0, 1.0);
-    }
-    else {
-        snapshot.instant_cps = static_cast<double>(count);
-
-        double avg_interval_ms = recent_avg_interval_ms(state->click_times_ms);
-        if (avg_interval_ms > 0.0) {
-            double cutoff = current_ms - 1000.0;
-            double oldest_gap_ms = state->click_times_ms[0] - cutoff;
-            if (oldest_gap_ms > 0.0) {
-                snapshot.instant_cps -= std::clamp(oldest_gap_ms / avg_interval_ms, 0.0, 1.0);
-            }
-        }
-
-        if (snapshot.instant_cps < 0.0) {
-            snapshot.instant_cps = 0.0;
-        }
+    if (should_refresh_live_cps) {
+        state->cached_live_cps = estimate_live_cps(
+            state->click_times_ms,
+            current_ms,
+            snapshot.ms_since_last_click,
+            verified_cps
+        );
+        state->last_live_cps_update_ms = current_ms;
     }
 
-    if (snapshot.instant_cps > state->peak_cps) {
-        state->peak_cps = snapshot.instant_cps;
-    }
-
+    snapshot.instant_cps = state->cached_live_cps;
     snapshot.peak_cps = state->peak_cps;
     return snapshot;
 }
@@ -266,6 +423,7 @@ void register_click(AppState* state, double t_ms) {
     state->click_times_ms.push_back(t_ms);
     ++state->total_clicks;
     state->last_click_time_ms = t_ms;
+    update_verified_peak(state, t_ms);
 }
 
 bool register_raw_mouse(HWND hwnd) {
@@ -282,6 +440,8 @@ void reset_stats(AppState* state) {
     state->peak_cps = 0.0;
     state->last_click_time_ms = -1.0;
     state->total_clicks = 0;
+    state->cached_live_cps = 0.0;
+    state->last_live_cps_update_ms = -1.0;
 }
 
 void discard_pending_raw_input(HWND hwnd) {
