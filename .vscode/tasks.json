@@ -1,0 +1,32 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"type": "cmake",
+			"label": "CMake: build",
+			"command": "build",
+			"targets": [
+				"ALL_BUILD"
+			],
+			"group": "build",
+			"problemMatcher": [],
+			"detail": "CMake template build task"
+		},
+		{
+			"label": "CMake: build x64-Release",
+			"type": "shell",
+			"command": "cmake",
+			"args": [
+				"--build",
+				"${workspaceFolder}/out/build/x64-Release",
+				"--config",
+				"RelWithDebInfo"
+			],
+			"group": "build",
+			"problemMatcher": [
+				"$msCompile"
+			],
+			"detail": "Build the existing x64-Release CMake tree used by Visual Studio 2022"
+		}
+	]
+}
