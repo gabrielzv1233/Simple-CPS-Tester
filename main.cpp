@@ -5,11 +5,15 @@
 #include <cstdio>
 #include <cwchar>
 #include <memory>
+#include <iostream>
 
 #pragma comment(lib, "winmm.lib")
 
 constexpr size_t kTimestampCapacity = 131072;
-constexpr int kRecentIntervalSampleCount = 8;
+constexpr size_t kRecentIntervalSampleCount = 32;
+constexpr size_t kMinMicroburstSafeClickCount = 10;
+constexpr double kBurstGapRatio = 0.25;
+constexpr double kBurstGapThresholdCeilingMs = 0.25;
 constexpr UINT_PTR kUiTimerId = 1;
 constexpr UINT kUiTimerMs = 1;
 
@@ -169,13 +173,36 @@ double recent_avg_interval_ms(const TimestampRing& ring) {
         return -1.0;
     }
 
-    size_t start = ring.size > static_cast<size_t>(kRecentIntervalSampleCount) ? ring.size - static_cast<size_t>(kRecentIntervalSampleCount) : 1;
-    double sum = 0.0;
-    int count = 0;
+    size_t start = ring.size > kRecentIntervalSampleCount ? ring.size - kRecentIntervalSampleCount : 1;
+    std::array<double, kRecentIntervalSampleCount> intervals{};
+    size_t interval_count = 0;
+    double max_interval_ms = 0.0;
 
     for (size_t i = start; i < ring.size; ++i) {
         double d = ring[i] - ring[i - 1];
         if (d > 0.0) {
+            intervals[interval_count++] = d;
+            if (d > max_interval_ms) {
+                max_interval_ms = d;
+            }
+        }
+    }
+
+    if (!interval_count) {
+        return -1.0;
+    }
+
+    if (max_interval_ms < kBurstGapThresholdCeilingMs && ring.size < kMinMicroburstSafeClickCount) {
+        return -1.0;
+    }
+
+    double significant_gap_cutoff_ms = std::min(max_interval_ms * kBurstGapRatio, kBurstGapThresholdCeilingMs);
+    double sum = 0.0;
+    size_t count = 0;
+
+    for (size_t i = 0; i < interval_count; ++i) {
+        double d = intervals[i];
+        if (d >= significant_gap_cutoff_ms) {
             sum += d;
             ++count;
         }
@@ -211,29 +238,17 @@ Snapshot get_snapshot(AppState* state, double current_ms) {
         snapshot.instant_cps = std::clamp(remaining_ms / 1000.0, 0.0, 1.0);
     }
     else {
+        snapshot.instant_cps = static_cast<double>(count);
+
         double avg_interval_ms = recent_avg_interval_ms(state->click_times_ms);
-
-        if (avg_interval_ms <= 0.0) {
-            double span = state->click_times_ms[count - 1] - state->click_times_ms[0];
-            if (span > 0.0) {
-                avg_interval_ms = span / static_cast<double>(count - 1);
-            }
-            else {
-                avg_interval_ms = 1000.0;
+        if (avg_interval_ms > 0.0) {
+            double cutoff = current_ms - 1000.0;
+            double oldest_gap_ms = state->click_times_ms[0] - cutoff;
+            if (oldest_gap_ms > 0.0) {
+                snapshot.instant_cps -= std::clamp(oldest_gap_ms / avg_interval_ms, 0.0, 1.0);
             }
         }
 
-        double first_click_ms = state->click_times_ms[0];
-        double last_click_ms = state->click_times_ms[count - 1];
-        double span_ms = last_click_ms - first_click_ms;
-        double idle_ms = snapshot.ms_since_last_click >= 0.0 ? snapshot.ms_since_last_click : 0.0;
-
-        double effective_window_ms = span_ms + avg_interval_ms + idle_ms;
-        if (effective_window_ms < avg_interval_ms) {
-            effective_window_ms = avg_interval_ms;
-        }
-
-        snapshot.instant_cps = static_cast<double>(count) * 1000.0 / effective_window_ms;
         if (snapshot.instant_cps < 0.0) {
             snapshot.instant_cps = 0.0;
         }
@@ -267,6 +282,12 @@ void reset_stats(AppState* state) {
     state->peak_cps = 0.0;
     state->last_click_time_ms = -1.0;
     state->total_clicks = 0;
+}
+
+void discard_pending_raw_input(HWND hwnd) {
+    MSG msg{};
+    while (PeekMessageW(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE)) {
+    }
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -331,6 +352,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_KEYDOWN: {
         if (state && (wparam == 'R' || wparam == 'r')) {
             reset_stats(state);
+            discard_pending_raw_input(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
