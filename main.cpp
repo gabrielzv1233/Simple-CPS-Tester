@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cwchar>
 #include <memory>
-#include <iostream>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -37,6 +36,12 @@ constexpr double kLiveClusterGapFloorMs = 0.05;
 constexpr double kLiveClusterGapCeilingMs = 1.0;
 constexpr UINT_PTR kUiTimerId = 1;
 constexpr UINT kUiTimerMs = ui_timer_interval_ms(kWindowMaxRefreshRateHz);
+constexpr UINT kInputResetMessage = WM_APP + 1;
+constexpr UINT kInputShutdownMessage = WM_APP + 2;
+constexpr DWORD kInputReadyTimeoutMs = 5000;
+
+const wchar_t kMainWindowClassName[] = L"RawCPSTesterWindow";
+const wchar_t kInputWindowClassName[] = L"RawCPSTesterInputWindow";
 
 constexpr int kDefaultWindowWidth = 300;
 constexpr int kDefaultWindowHeight = 200;
@@ -113,17 +118,29 @@ struct Snapshot {
 };
 
 struct AppState {
+    SRWLOCK stats_lock = SRWLOCK_INIT;
     TimestampRing click_times_ms;
     unsigned long long total_clicks = 0;
     double peak_cps = 0.0;
     double last_click_time_ms = -1.0;
     double cached_live_cps = 0.0;
     double last_live_cps_update_ms = -1.0;
-    bool ui_dirty = true;
+    HINSTANCE instance = nullptr;
+    HANDLE input_thread = nullptr;
+    HANDLE input_ready_event = nullptr;
+    HWND input_hwnd = nullptr;
+    DWORD input_thread_id = 0;
+    bool input_ready = false;
+    bool input_registration_failed = false;
     HFONT main_font = nullptr;
     HFONT sub_font = nullptr;
     HFONT hint_font = nullptr;
     HBRUSH bg_brush = nullptr;
+    HDC backbuffer_dc = nullptr;
+    HBITMAP backbuffer_bitmap = nullptr;
+    HGDIOBJ backbuffer_old_bitmap = nullptr;
+    int backbuffer_width = 0;
+    int backbuffer_height = 0;
     bool timer_resolution_started = false;
     LARGE_INTEGER qpc_frequency{};
 };
@@ -185,6 +202,65 @@ void draw_text_centered(HDC hdc, const wchar_t* text, int y, HFONT font, COLORRE
     SelectObject(hdc, old_font);
 }
 
+void release_backbuffer(AppState* state) {
+    if (!state) {
+        return;
+    }
+
+    if (state->backbuffer_dc && state->backbuffer_bitmap) {
+        SelectObject(state->backbuffer_dc, state->backbuffer_old_bitmap);
+        DeleteObject(state->backbuffer_bitmap);
+    }
+
+    state->backbuffer_bitmap = nullptr;
+    state->backbuffer_old_bitmap = nullptr;
+    state->backbuffer_width = 0;
+    state->backbuffer_height = 0;
+
+    if (state->backbuffer_dc) {
+        DeleteDC(state->backbuffer_dc);
+        state->backbuffer_dc = nullptr;
+    }
+}
+
+bool ensure_backbuffer(AppState* state, HDC target_dc, int width, int height) {
+    if (!state || width <= 0 || height <= 0) {
+        return false;
+    }
+
+    if (!state->backbuffer_dc) {
+        state->backbuffer_dc = CreateCompatibleDC(target_dc);
+        if (!state->backbuffer_dc) {
+            return false;
+        }
+    }
+
+    if (state->backbuffer_bitmap &&
+        state->backbuffer_width == width &&
+        state->backbuffer_height == height) {
+        return true;
+    }
+
+    if (state->backbuffer_bitmap) {
+        SelectObject(state->backbuffer_dc, state->backbuffer_old_bitmap);
+        DeleteObject(state->backbuffer_bitmap);
+        state->backbuffer_bitmap = nullptr;
+        state->backbuffer_old_bitmap = nullptr;
+    }
+
+    HBITMAP new_bitmap = CreateCompatibleBitmap(target_dc, width, height);
+    if (!new_bitmap) {
+        release_backbuffer(state);
+        return false;
+    }
+
+    state->backbuffer_old_bitmap = SelectObject(state->backbuffer_dc, new_bitmap);
+    state->backbuffer_bitmap = new_bitmap;
+    state->backbuffer_width = width;
+    state->backbuffer_height = height;
+    return true;
+}
+
 void prune_old_clicks(AppState* state, double current_ms) {
     double cutoff = current_ms - kPeakSpreadWindowMs;
     while (state->click_times_ms.size && state->click_times_ms.front() < cutoff) {
@@ -192,12 +268,22 @@ void prune_old_clicks(AppState* state, double current_ms) {
     }
 }
 
-double recent_avg_interval_ms(const TimestampRing& ring) {
-    if (ring.size < 2) {
+size_t find_recent_start_index(const TimestampRing& ring, double cutoff_ms) {
+    size_t start_index = 0;
+    while (start_index < ring.size && ring[start_index] < cutoff_ms) {
+        ++start_index;
+    }
+
+    return start_index;
+}
+
+double recent_avg_interval_ms(const TimestampRing& ring, size_t start_index) {
+    size_t count_in_window = ring.size > start_index ? ring.size - start_index : 0;
+    if (count_in_window < 2) {
         return -1.0;
     }
 
-    size_t start = ring.size > kRecentIntervalSampleCount ? ring.size - kRecentIntervalSampleCount : 1;
+    size_t start = count_in_window > kRecentIntervalSampleCount ? ring.size - kRecentIntervalSampleCount : start_index + 1;
     std::array<double, kRecentIntervalSampleCount> intervals{};
     size_t interval_count = 0;
     double max_interval_ms = 0.0;
@@ -216,7 +302,7 @@ double recent_avg_interval_ms(const TimestampRing& ring) {
         return -1.0;
     }
 
-    if (max_interval_ms < kBurstGapThresholdCeilingMs && ring.size < kMinMicroburstSafeClickCount) {
+    if (max_interval_ms < kBurstGapThresholdCeilingMs && count_in_window < kMinMicroburstSafeClickCount) {
         return -1.0;
     }
 
@@ -239,24 +325,24 @@ double recent_avg_interval_ms(const TimestampRing& ring) {
     return sum / static_cast<double>(count);
 }
 
-double compute_verified_window_cps(const TimestampRing& ring, double current_ms) {
+double compute_verified_window_cps(const TimestampRing& ring, size_t start_index, double current_ms) {
     double window_ms = kPeakSpreadWindowMs > 0.0 ? kPeakSpreadWindowMs : 1000.0;
     double cps_scale = 1000.0 / window_ms;
-    size_t count = ring.size;
+    size_t count = ring.size > start_index ? ring.size - start_index : 0;
     if (count == 0) {
         return 0.0;
     }
 
     if (count == 1) {
-        double remaining_ms = (ring[0] + window_ms) - current_ms;
+        double remaining_ms = (ring[start_index] + window_ms) - current_ms;
         return std::clamp(remaining_ms / window_ms, 0.0, 1.0) * cps_scale;
     }
 
     double cps = static_cast<double>(count) * cps_scale;
-    double avg_interval_ms = recent_avg_interval_ms(ring);
+    double avg_interval_ms = recent_avg_interval_ms(ring, start_index);
     if (avg_interval_ms > 0.0) {
         double cutoff = current_ms - window_ms;
-        double oldest_gap_ms = ring[0] - cutoff;
+        double oldest_gap_ms = ring[start_index] - cutoff;
         if (oldest_gap_ms > 0.0) {
             cps -= std::clamp(oldest_gap_ms / avg_interval_ms, 0.0, 1.0) * cps_scale;
         }
@@ -292,16 +378,17 @@ void push_live_cluster(
     cluster_click_counts[cluster_count - 1] = click_count;
 }
 
-double estimate_live_cps(const TimestampRing& ring, double current_ms, double ms_since_last_click, double fallback_cps) {
-    if (ring.size == 0) {
+double estimate_live_cps(const TimestampRing& ring, size_t start_index, double current_ms, double ms_since_last_click, double fallback_cps) {
+    size_t count_in_window = ring.size > start_index ? ring.size - start_index : 0;
+    if (count_in_window == 0) {
         return 0.0;
     }
 
-    if (ring.size == 1) {
+    if (count_in_window == 1) {
         return fallback_cps;
     }
 
-    size_t start = ring.size > kMaxLiveClickSamples ? ring.size - kMaxLiveClickSamples : 0;
+    size_t start = count_in_window > kMaxLiveClickSamples ? ring.size - kMaxLiveClickSamples : start_index;
     double max_gap_ms = 0.0;
     for (size_t i = start + 1; i < ring.size; ++i) {
         double gap_ms = ring[i] - ring[i - 1];
@@ -377,19 +464,25 @@ double estimate_live_cps(const TimestampRing& ring, double current_ms, double ms
     return static_cast<double>(total_clicks) * 1000.0 / effective_window_ms;
 }
 
-void update_verified_peak(AppState* state, double current_ms) {
+void update_verified_peak_locked(AppState* state, double current_ms) {
     prune_old_clicks(state, current_ms);
-    double verified_cps = compute_verified_window_cps(state->click_times_ms, current_ms);
+    double verified_cps = compute_verified_window_cps(state->click_times_ms, 0, current_ms);
     if (verified_cps > state->peak_cps) {
         state->peak_cps = verified_cps;
     }
 }
 
 Snapshot get_snapshot(AppState* state, double current_ms) {
-    prune_old_clicks(state, current_ms);
-
     Snapshot snapshot{};
+    bool should_refresh_live_cps =
+        state->last_live_cps_update_ms < 0.0 ||
+        kCpsValueUpdateIntervalMs <= 0.0 ||
+        (current_ms - state->last_live_cps_update_ms) >= kCpsValueUpdateIntervalMs;
+    double live_cps = state->cached_live_cps;
+
+    AcquireSRWLockShared(&state->stats_lock);
     snapshot.total_clicks = state->total_clicks;
+    snapshot.peak_cps = state->peak_cps;
 
     if (state->last_click_time_ms >= 0.0) {
         snapshot.ms_since_last_click = current_ms - state->last_click_time_ms;
@@ -398,37 +491,44 @@ Snapshot get_snapshot(AppState* state, double current_ms) {
         }
     }
 
-    double verified_cps = compute_verified_window_cps(state->click_times_ms, current_ms);
-    bool should_refresh_live_cps =
-        state->last_live_cps_update_ms < 0.0 ||
-        kCpsValueUpdateIntervalMs <= 0.0 ||
-        state->click_times_ms.size == 0 ||
-        (current_ms - state->last_live_cps_update_ms) >= kCpsValueUpdateIntervalMs;
+    if (snapshot.ms_since_last_click >= 0.0 && snapshot.ms_since_last_click < kPeakSpreadWindowMs) {
+        size_t start_index = find_recent_start_index(
+            state->click_times_ms,
+            current_ms - kPeakSpreadWindowMs
+        );
+        double verified_cps = compute_verified_window_cps(state->click_times_ms, start_index, current_ms);
+        if (should_refresh_live_cps) {
+            live_cps = estimate_live_cps(
+                state->click_times_ms,
+                start_index,
+                current_ms,
+                snapshot.ms_since_last_click,
+                verified_cps
+            );
+        }
+    }
+    else if (snapshot.ms_since_last_click >= kPeakSpreadWindowMs) {
+        live_cps = 0.0;
+    }
+    ReleaseSRWLockShared(&state->stats_lock);
 
     if (should_refresh_live_cps) {
-        state->cached_live_cps = estimate_live_cps(
-            state->click_times_ms,
-            current_ms,
-            snapshot.ms_since_last_click,
-            verified_cps
-        );
+        state->cached_live_cps = live_cps;
         state->last_live_cps_update_ms = current_ms;
     }
 
     snapshot.instant_cps = state->cached_live_cps;
-    snapshot.peak_cps = state->peak_cps;
     return snapshot;
 }
 
-void register_click(AppState* state, double t_ms) {
+void register_click_locked(AppState* state, double t_ms) {
     state->click_times_ms.push_back(t_ms);
     ++state->total_clicks;
     state->last_click_time_ms = t_ms;
-    state->ui_dirty = true;
-    update_verified_peak(state, t_ms);
+    update_verified_peak_locked(state, t_ms);
 }
 
-void process_raw_input_message(AppState* state, LPARAM lparam) {
+void process_raw_input_message_locked(AppState* state, LPARAM lparam) {
     RAWINPUT raw{};
     UINT size = sizeof(raw);
 
@@ -441,13 +541,22 @@ void process_raw_input_message(AppState* state, LPARAM lparam) {
     }
 
     if (raw.data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) {
-        register_click(state, now_ms(state));
+        register_click_locked(state, now_ms(state));
     }
 }
 
 void drain_pending_raw_input_messages(HWND hwnd, AppState* state, LPARAM first_lparam) {
-    (void)hwnd;
-    process_raw_input_message(state, first_lparam);
+    AcquireSRWLockExclusive(&state->stats_lock);
+    process_raw_input_message_locked(state, first_lparam);
+
+    MSG msg{};
+    while (PeekMessageW(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE)) {
+        process_raw_input_message_locked(state, msg.lParam);
+        if (GET_RAWINPUT_CODE_WPARAM(msg.wParam) == RIM_INPUT) {
+            DefWindowProcW(hwnd, WM_INPUT, msg.wParam, msg.lParam);
+        }
+    }
+    ReleaseSRWLockExclusive(&state->stats_lock);
 }
 
 bool register_raw_mouse(HWND hwnd) {
@@ -459,19 +568,186 @@ bool register_raw_mouse(HWND hwnd) {
     return RegisterRawInputDevices(&device, 1, sizeof(device)) == TRUE;
 }
 
-void reset_stats(AppState* state) {
+void reset_shared_stats_locked(AppState* state) {
     state->click_times_ms.clear();
     state->peak_cps = 0.0;
     state->last_click_time_ms = -1.0;
     state->total_clicks = 0;
-    state->cached_live_cps = 0.0;
-    state->last_live_cps_update_ms = -1.0;
-    state->ui_dirty = true;
 }
 
 void discard_pending_raw_input(HWND hwnd) {
     MSG msg{};
     while (PeekMessageW(&msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE)) {
+    }
+}
+
+LRESULT CALLBACK input_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    AppState* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return TRUE;
+    }
+
+    case WM_CREATE: {
+        if (!state) {
+            return -1;
+        }
+
+        state->input_hwnd = hwnd;
+        state->input_ready = true;
+        state->input_registration_failed = !register_raw_mouse(hwnd);
+        if (state->input_ready_event) {
+            SetEvent(state->input_ready_event);
+        }
+
+        return state->input_registration_failed ? -1 : 0;
+    }
+
+    case WM_INPUT: {
+        if (state) {
+            drain_pending_raw_input_messages(hwnd, state, lparam);
+        }
+
+        if (GET_RAWINPUT_CODE_WPARAM(wparam) == RIM_INPUT) {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        return 0;
+    }
+
+    case kInputResetMessage: {
+        if (!state) {
+            return 0;
+        }
+
+        discard_pending_raw_input(hwnd);
+        AcquireSRWLockExclusive(&state->stats_lock);
+        reset_shared_stats_locked(state);
+        ReleaseSRWLockExclusive(&state->stats_lock);
+        return 0;
+    }
+
+    case kInputShutdownMessage: {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+
+    case WM_DESTROY: {
+        if (state) {
+            state->input_hwnd = nullptr;
+        }
+
+        PostQuitMessage(0);
+        return 0;
+    }
+    }
+
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+DWORD WINAPI input_thread_proc(LPVOID param) {
+    auto* state = static_cast<AppState*>(param);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = state->instance;
+    wc.lpfnWndProc = input_window_proc;
+    wc.lpszClassName = kInputWindowClassName;
+
+    if (!RegisterClassExW(&wc)) {
+        DWORD error = GetLastError();
+        if (error != ERROR_CLASS_ALREADY_EXISTS) {
+            state->input_ready = true;
+            state->input_registration_failed = true;
+            if (state->input_ready_event) {
+                SetEvent(state->input_ready_event);
+            }
+            return 1;
+        }
+    }
+
+    HWND hwnd = CreateWindowExW(
+        0,
+        kInputWindowClassName,
+        L"",
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        nullptr,
+        nullptr,
+        state->instance,
+        state
+    );
+
+    if (!hwnd) {
+        state->input_ready = true;
+        state->input_registration_failed = true;
+        if (state->input_ready_event) {
+            SetEvent(state->input_ready_event);
+        }
+        return 1;
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        DispatchMessageW(&msg);
+    }
+
+    return 0;
+}
+
+bool start_input_thread(AppState* state) {
+    state->input_ready = false;
+    state->input_registration_failed = false;
+    state->input_ready_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!state->input_ready_event) {
+        return false;
+    }
+
+    state->input_thread = CreateThread(
+        nullptr,
+        0,
+        input_thread_proc,
+        state,
+        0,
+        &state->input_thread_id
+    );
+
+    if (!state->input_thread) {
+        CloseHandle(state->input_ready_event);
+        state->input_ready_event = nullptr;
+        return false;
+    }
+
+    DWORD wait_result = WaitForSingleObject(state->input_ready_event, kInputReadyTimeoutMs);
+    CloseHandle(state->input_ready_event);
+    state->input_ready_event = nullptr;
+
+    return wait_result == WAIT_OBJECT_0 &&
+        state->input_ready &&
+        !state->input_registration_failed &&
+        state->input_hwnd != nullptr;
+}
+
+void stop_input_thread(AppState* state) {
+    if (!state) {
+        return;
+    }
+
+    if (state->input_hwnd) {
+        PostMessageW(state->input_hwnd, kInputShutdownMessage, 0, 0);
+    }
+
+    if (state->input_thread) {
+        WaitForSingleObject(state->input_thread, kInputReadyTimeoutMs);
+        CloseHandle(state->input_thread);
+        state->input_thread = nullptr;
     }
 }
 
@@ -490,8 +766,6 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return -1;
         }
 
-        QueryPerformanceFrequency(&state->qpc_frequency);
-
         state->main_font = make_font(scaled_font_height(kMainFontPx, kMainTextScale), FW_BOLD);
         state->sub_font = make_font(scaled_font_height(kSubFontPx, kSubTextScale), FW_MEDIUM);
         state->hint_font = make_font(scaled_font_height(kHintFontPx, kHintTextScale), FW_MEDIUM);
@@ -501,20 +775,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             state->timer_resolution_started = true;
         }
 
-        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
-        register_raw_mouse(hwnd);
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         SetTimer(hwnd, kUiTimerId, kUiTimerMs, nullptr);
-        return 0;
-    }
-
-    case WM_INPUT: {
-        if (!state) {
-            return 0;
-        }
-
-        drain_pending_raw_input_messages(hwnd, state, lparam);
         return 0;
     }
 
@@ -529,8 +792,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 
     case WM_KEYDOWN: {
         if (state && (wparam == 'R' || wparam == 'r')) {
-            reset_stats(state);
-            discard_pending_raw_input(hwnd);
+            if (state->input_hwnd) {
+                SendMessageW(state->input_hwnd, kInputResetMessage, 0, 0);
+            }
+            state->cached_live_cps = 0.0;
+            state->last_live_cps_update_ms = -1.0;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -552,11 +818,13 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         int width = client.right - client.left;
         int height = client.bottom - client.top;
 
-        HDC mem_dc = CreateCompatibleDC(hdc);
-        HBITMAP mem_bmp = CreateCompatibleBitmap(hdc, width, height);
-        HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+        HDC draw_dc = hdc;
+        bool using_backbuffer = state && ensure_backbuffer(state, hdc, width, height);
+        if (using_backbuffer) {
+            draw_dc = state->backbuffer_dc;
+        }
 
-        FillRect(mem_dc, &client, state && state->bg_brush ? state->bg_brush : reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+        FillRect(draw_dc, &client, state && state->bg_brush ? state->bg_brush : reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
 
         RECT content = client;
         content.left += kPaddingLeft + kLayoutOffsetX;
@@ -594,9 +862,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             swprintf_s(ms_text, L"Last: N/A");
         }
 
-        int main_h = state && state->main_font ? get_font_height(mem_dc, state->main_font) : kMainFontPx;
-        int sub_h = state && state->sub_font ? get_font_height(mem_dc, state->sub_font) : kSubFontPx;
-        int hint_h = state && state->hint_font ? get_font_height(mem_dc, state->hint_font) : kHintFontPx;
+        int main_h = state && state->main_font ? get_font_height(draw_dc, state->main_font) : kMainFontPx;
+        int sub_h = state && state->sub_font ? get_font_height(draw_dc, state->sub_font) : kSubFontPx;
+        int hint_h = state && state->hint_font ? get_font_height(draw_dc, state->hint_font) : kHintFontPx;
 
         int block_h = main_h + kMainToSubSpacingPx + sub_h + kSubLineSpacingPx + sub_h + kSubLineSpacingPx + sub_h;
         int available_h = content.bottom - content.top - hint_h - kHintBottomGapPx;
@@ -608,33 +876,32 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         int y = content.top + (available_h - block_h) / 2;
 
         if (state) {
-            draw_text_centered(mem_dc, cps_text, y, state->main_font, kMainTextColor, content);
+            draw_text_centered(draw_dc, cps_text, y, state->main_font, kMainTextColor, content);
             y += main_h + kMainToSubSpacingPx;
 
-            draw_text_centered(mem_dc, peak_text, y, state->sub_font, kSubTextColor, content);
+            draw_text_centered(draw_dc, peak_text, y, state->sub_font, kSubTextColor, content);
             y += sub_h + kSubLineSpacingPx;
 
-            draw_text_centered(mem_dc, total_text, y, state->sub_font, kSubTextColor, content);
+            draw_text_centered(draw_dc, total_text, y, state->sub_font, kSubTextColor, content);
             y += sub_h + kSubLineSpacingPx;
 
-            draw_text_centered(mem_dc, ms_text, y, state->sub_font, kSubTextColor, content);
+            draw_text_centered(draw_dc, ms_text, y, state->sub_font, kSubTextColor, content);
 
             int hint_y = content.bottom - hint_h - kHintBottomGapPx;
-            draw_text_centered(mem_dc, hint_text, hint_y, state->hint_font, kHintTextColor, content);
-            state->ui_dirty = false;
+            draw_text_centered(draw_dc, hint_text, hint_y, state->hint_font, kHintTextColor, content);
         }
 
-        BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
-
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(mem_bmp);
-        DeleteDC(mem_dc);
+        if (using_backbuffer) {
+            BitBlt(hdc, 0, 0, width, height, draw_dc, 0, 0, SRCCOPY);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
 
     case WM_DESTROY: {
         if (state) {
+            stop_input_thread(state);
+
             if (state->main_font) {
                 DeleteObject(state->main_font);
                 state->main_font = nullptr;
@@ -655,6 +922,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 state->bg_brush = nullptr;
             }
 
+            release_backbuffer(state);
+
             if (state->timer_resolution_started) {
                 timeEndPeriod(1);
                 state->timer_resolution_started = false;
@@ -674,12 +943,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     auto state = std::make_unique<AppState>();
+    state->instance = instance;
+    QueryPerformanceFrequency(&state->qpc_frequency);
+
+    if (!start_input_thread(state.get())) {
+        stop_input_thread(state.get());
+        return 1;
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.hInstance = instance;
     wc.lpfnWndProc = window_proc;
-    wc.lpszClassName = L"RawCPSTesterWindow";
+    wc.lpszClassName = kMainWindowClassName;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
@@ -707,6 +983,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     );
 
     if (!hwnd) {
+        stop_input_thread(state.get());
         return 1;
     }
 
